@@ -1,0 +1,58 @@
+[project]
+name = "waypost-mashov"
+version = "0.1.0"
+description = "Standalone Waypost actions for Israeli Mashov school portal syncing, homework calendar events, lesson summaries, ishur approvals, and morning briefings."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.9",
+  "pymashov>=0.0.2",
+]
+
+[project.entry-points."waypost.actions"]
+mashov_sync = "waypost_mashov.sync_action:MashovSyncAction"
+mashov_morning_briefing = "waypost_mashov.briefing_action:MashovMorningBriefingAction"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.8",
+  "pyright>=1.1.390",
+  "waypost",
+]
+
+[tool.uv.sources]
+waypost = { git = "https://github.com/ronshapiro/waypost.git", subdirectory = "python" }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/waypost_mashov"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+indent-width = 2
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.format]
+indent-style = "space"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E111", "E114", "E117"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E501"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
