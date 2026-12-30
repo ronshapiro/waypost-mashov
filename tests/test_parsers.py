@@ -20,36 +20,35 @@ from waypost_mashov.models import IshurKind
 def test_parse_homework_and_lesson_summaries() -> None:
   raw = [
     {
-      "lessonId": "101",
-      "subjectName": "מתמטיקה",
-      "homework": "עמוד 42 תרגילים 1-5",
-      "lessonDate": "2026-12-30T00:00:00",
-      "dueDate": "2026-12-31T00:00:00",
-      "teacherName": "דנה",
-      "lessonTopic": "שברים פשוטים וחיבורם",
+      "lessonId": 825,
+      "subjectName": "עברית",
+      "homework": "דף עבודה וקריאה",
+      "lessonDate": "2026-11-03T00:00:00",
+      "dueDate": "2026-11-04T00:00:00",
+      "remark": "תיהלוך טקסט - הבנה בממדי ההבנה",
     }
   ]
   homework = parse_homework_items(raw)
   assert len(homework) == 1
-  assert homework[0].subject == "מתמטיקה"
-  assert homework[0].due_date == date(2026, 12, 31)
+  assert homework[0].subject == "עברית"
+  assert homework[0].due_date == date(2026, 11, 4)
 
   summaries = parse_lesson_summaries(raw)
   assert len(summaries) == 1
-  assert summaries[0].summary == "שברים פשוטים וחיבורם"
+  assert summaries[0].summary == "תיהלוך טקסט - הבנה בממדי ההבנה"
 
 
 def test_parse_behavior_and_unjustified_absences() -> None:
   raw = [
     {
-      "groupId": 77,
-      "lesson": 3,
-      "lessonDate": "2026-12-30T00:00:00",
+      "groupId": 56,
+      "lesson": 6,
+      "lessonDate": "2026-11-15T00:00:00",
       "achvaName": "חיסור",
       "justificationId": -1,
-      "justification": "",
+      "justification": "ללא הערות",
       "reporter": "רוני",
-      "subject": "אנגלית",
+      "subject": "מוזיקה",
     },
     {
       "groupId": 78,
@@ -80,22 +79,23 @@ def test_parse_behavior_and_unjustified_absences() -> None:
 def test_parse_permission_forms_skips_already_approved() -> None:
   raw = [
     {
-      "formId": "trip-9",
-      "title": "אישור טיול שנתי",
-      "description": "יציאה לגליל ב-07:30",
-      "eventDate": "2027-01-10T00:00:00",
-      "isApproved": False,
+      "id": 2,
+      "title": "סיור ספריה ישובית",
+      "description": "<p><strong>יציאה</strong> לסיור ב-08:00</p>",
+      "activityStartDate": "2027-01-10T00:00:00",
+      "isAnswered": False,
     },
     {
-      "formId": "trip-8",
+      "id": 1,
       "title": "אישור ישן",
-      "isApproved": True,
+      "isAnswered": True,
     },
   ]
   forms = parse_permission_forms(raw, deep_link_base_url="https://web.mashov.info/students/main")
   assert len(forms) == 1
   assert forms[0].kind == IshurKind.PERMISSION_FORM
-  assert forms[0].deep_link == "https://web.mashov.info/students/main/forms/trip-9"
+  assert forms[0].details == "יציאה לסיור ב-08:00"
+  assert forms[0].deep_link == "https://web.mashov.info/students/main/schoolActivities"
 
 
 def test_parse_grades_messages_and_timetable() -> None:

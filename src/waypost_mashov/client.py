@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 from collections.abc import Mapping
 from datetime import date, datetime
 from types import TracebackType
@@ -25,6 +27,18 @@ from waypost_mashov.models import (
 )
 
 log = logging.getLogger(__name__)
+
+_HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
+_WHITESPACE_PATTERN = re.compile(r"\s+")
+
+
+def _strip_html(raw_text: str, *, max_length: int = 350) -> str:
+  """Convert HTML fragments from Mashov descriptions into clean plain text."""
+  cleaned = html.unescape(_HTML_TAG_PATTERN.sub(" ", raw_text))
+  cleaned = _WHITESPACE_PATTERN.sub(" ", cleaned).strip()
+  if len(cleaned) > max_length:
+    return cleaned[: max_length - 3].rstrip() + "..."
+  return cleaned
 
 
 def _string_field(mapping: Mapping[str, Any], *keys: str) -> str:
@@ -112,6 +126,7 @@ def parse_lesson_summaries(raw_items: Any) -> list[LessonSummaryItem]:
       continue
     summary = _string_field(
       entry,
+      "remark",
       "lessonTopic",
       "topic",
       "lessonSummary",
@@ -265,14 +280,28 @@ def parse_permission_forms(raw_items: Any, *, deep_link_base_url: str) -> list[I
   for entry in raw_items:
     if not isinstance(entry, Mapping):
       continue
-    if entry.get("isApproved") or entry.get("approved") or entry.get("signed"):
+    if (
+      entry.get("isAnswered")
+      or entry.get("isApproved")
+      or entry.get("approved")
+      or entry.get("signed")
+    ):
       continue
     status = _string_field(entry, "status").lower()
     if status in {"approved", "signed", "completed", "done"}:
       continue
     title = _string_field(entry, "title", "formName", "subject", "name") or "אישור הורים"
-    details = _string_field(entry, "description", "details", "text", "body", "message")
-    event_date = _date_field(entry, "eventDate", "dueDate", "date", "expirationDate")
+    raw_details = _string_field(entry, "description", "details", "text", "body", "message")
+    details = _strip_html(raw_details) if "<" in raw_details else raw_details
+    event_date = _date_field(
+      entry,
+      "activityStartDate",
+      "eventDate",
+      "endAnswerDate",
+      "dueDate",
+      "date",
+      "expirationDate",
+    )
     raw_identifier = _string_field(entry, "formId", "approvalId", "id")
     item_key = raw_identifier or stable_content_hash(
       title,
@@ -281,7 +310,7 @@ def parse_permission_forms(raw_items: Any, *, deep_link_base_url: str) -> list[I
     )
     deep_link = _string_field(entry, "url", "deepLink", "link")
     if not deep_link:
-      deep_link = f"{base_url}/forms/{item_key}" if raw_identifier else f"{base_url}/forms"
+      deep_link = f"{base_url}/schoolActivities"
     parsed.append(
       IshurItem(
         item_key=item_key,
@@ -293,6 +322,8 @@ def parse_permission_forms(raw_items: Any, *, deep_link_base_url: str) -> list[I
         approval_payload={
           "item_id": item_key,
           "title": title,
+          "has_questions": isinstance(entry.get("activityData"), str)
+          and len(str(entry.get("activityData")).strip()) > 0,
           "raw": dict(entry),
         },
       )
@@ -475,18 +506,19 @@ class PyMashovGateway:
   async def get_lesson_summaries(
     self, student_id: str, *, history_endpoint: str
   ) -> list[LessonSummaryItem]:
-    path = history_endpoint.format(student_id=student_id)
-    try:
-      response = await self._client.request("GET", path)
-      summaries = parse_lesson_summaries(response.json())
-      if summaries:
-        return summaries
-    except MashovRequestError as error:
-      log.debug(
-        "Lesson history endpoint %s unavailable (%s); falling back to homework",
-        path,
-        error,
-      )
+    if history_endpoint.strip():
+      path = history_endpoint.format(student_id=student_id)
+      try:
+        response = await self._client.request("GET", path)
+        summaries = parse_lesson_summaries(response.json())
+        if summaries:
+          return summaries
+      except MashovRequestError as error:
+        log.debug(
+          "Lesson history endpoint %s unavailable (%s); falling back to homework",
+          path,
+          error,
+        )
 
     raw_homework = await self._client.get_homework(student_id)
     return parse_lesson_summaries(raw_homework)
@@ -528,6 +560,26 @@ class PyMashovGateway:
       raw_bells = None
     return parse_timetable(raw_timetable, raw_bells)
 
+  async def _resolve_parent_user_id(self) -> str:
+    response = await self._client.public_request(
+      "POST",
+      "/api/login",
+      json={
+        "username": self._credentials.username,
+        "password": self._credentials.password,
+        "semel": self._credentials.semel,
+        "year": self._credentials.year,
+      },
+    )
+    payload = response.json()
+    if isinstance(payload, Mapping):
+      credential = payload.get("credential")
+      if isinstance(credential, Mapping):
+        user_id = _string_field(credential, "userId", "id")
+        if user_id:
+          return user_id
+    return ""
+
   async def approve_ishur(
     self,
     *,
@@ -539,8 +591,21 @@ class PyMashovGateway:
   ) -> None:
     item_id = str(payload.get("item_id", "")).strip()
     if kind == IshurKind.PERMISSION_FORM:
+      if payload.get("has_questions"):
+        raise MashovRequestError(
+          "This activity includes questionnaire questions and must be answered in the Mashov portal"
+        )
       path = form_approve_endpoint.format(student_id=student_id, item_id=item_id)
-      await self._client.request("POST", path, json={"approved": True, "itemId": item_id})
+      parent_user_id = await self._resolve_parent_user_id()
+      activity_id: int | str = int(item_id) if item_id.isdigit() else item_id
+      body = {
+        "activityId": activity_id,
+        "studentGuid": student_id,
+        "userId": parent_user_id,
+        "answer": 1,
+        "remark": "",
+      }
+      await self._client.request("PUT", path, json=body)
       return
     path = justification_approve_endpoint.format(student_id=student_id, item_id=item_id)
     body = {

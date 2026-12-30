@@ -98,7 +98,8 @@ class BehaviorItem:
 
   def needs_justification(self) -> bool:
     """True when this event is an unjustified absence or lateness."""
-    if self.justification.strip() or self.justification_id > 0:
+    empty_justifications = {"", "ללא הערות", "ללא הצדקה"}
+    if self.justification_id > 0 or self.justification.strip() not in empty_justifications:
       return False
     lowered = self.event_name.lower()
     keywords = ("חיסור", "היעדרות", "איחור", "absence", "late", "tardy")
