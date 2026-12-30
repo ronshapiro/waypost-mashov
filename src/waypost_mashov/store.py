@@ -16,7 +16,7 @@ from waypost.api import (
   prune_table_before,
 )
 
-from waypost_mashov.models import IshurKind
+from waypost_mashov.models import IshurKind, TimetableLesson
 
 _CREATE_SEEN_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS mashov_seen_items (
@@ -56,6 +56,18 @@ CREATE TABLE IF NOT EXISTS mashov_ishur_prompts (
 )
 """
 
+_CREATE_TIMETABLE_SNAPSHOTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS mashov_timetable_snapshots (
+  rule_key TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  mashov_day INTEGER NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (rule_key, student_id, mashov_day)
+)
+"""
+
 
 @dataclass(frozen=True)
 class PendingIshurPrompt:
@@ -83,6 +95,7 @@ class MashovStore:
     await self._storage.execute(_CREATE_SEEN_TABLE_SQL)
     await self._storage.execute(_CREATE_FEED_STATE_TABLE_SQL)
     await self._storage.execute(_CREATE_ISHUR_PROMPTS_TABLE_SQL)
+    await self._storage.execute(_CREATE_TIMETABLE_SNAPSHOTS_TABLE_SQL)
 
   async def is_feed_seeded(self, rule_key: str, feed: str, student_id: str) -> bool:
     await self.ensure_schema()
@@ -226,6 +239,82 @@ class MashovStore:
       WHERE prompt_id = ?
       """,
       (encode_timestamp(now), prompt_id),
+    )
+
+  async def load_timetable_snapshots(
+    self, rule_key: str, student_id: str
+  ) -> dict[int, tuple[list[TimetableLesson], str]]:
+    """Return `{mashov_day: (lessons, content_hash)}` for previously stored weekdays."""
+    await self.ensure_schema()
+    rows = await self._storage.fetch_all(
+      """
+      SELECT mashov_day, snapshot_json, content_hash
+      FROM mashov_timetable_snapshots
+      WHERE rule_key = ? AND student_id = ?
+      """,
+      (rule_key, student_id),
+    )
+    snapshots: dict[int, tuple[list[TimetableLesson], str]] = {}
+    for row in rows:
+      if not isinstance(row[0], int) or not isinstance(row[1], str) or not isinstance(row[2], str):
+        continue
+      raw_lessons = json.loads(row[1])
+      lessons: list[TimetableLesson] = []
+      if isinstance(raw_lessons, list):
+        for entry in raw_lessons:
+          if not isinstance(entry, dict):
+            continue
+          lessons.append(
+            TimetableLesson(
+              mashov_day=row[0],
+              lesson_number=int(entry.get("lesson_number", 0)),
+              subject=str(entry.get("subject", "")),
+              room=str(entry.get("room", "")),
+              teachers=tuple(str(name) for name in entry.get("teachers", ())),
+            )
+          )
+      snapshots[row[0]] = (lessons, row[2])
+    return snapshots
+
+  async def save_timetable_snapshots(
+    self,
+    *,
+    rule_key: str,
+    student_id: str,
+    snapshots: dict[int, tuple[list[TimetableLesson], str]],
+    now: datetime,
+  ) -> None:
+    if not snapshots:
+      return
+    await self.ensure_schema()
+    timestamp = encode_timestamp(now)
+    parameter_rows: list[tuple[SqlValue, ...]] = []
+    for mashov_day, (lessons, content_hash) in snapshots.items():
+      serialized = json.dumps(
+        [
+          {
+            "lesson_number": lesson.lesson_number,
+            "subject": lesson.subject,
+            "room": lesson.room,
+            "teachers": list(lesson.teachers),
+          }
+          for lesson in lessons
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+      )
+      parameter_rows.append((rule_key, student_id, mashov_day, serialized, content_hash, timestamp))
+    await self._storage.execute_many(
+      """
+      INSERT INTO mashov_timetable_snapshots
+        (rule_key, student_id, mashov_day, snapshot_json, content_hash, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(rule_key, student_id, mashov_day) DO UPDATE SET
+        snapshot_json = excluded.snapshot_json,
+        content_hash = excluded.content_hash,
+        updated_at = excluded.updated_at
+      """,
+      parameter_rows,
     )
 
   async def prune(self, retention: timedelta, now: datetime) -> int:

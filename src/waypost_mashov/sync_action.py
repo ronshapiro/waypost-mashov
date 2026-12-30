@@ -54,8 +54,16 @@ from waypost_mashov.formatting import (
   format_ishur_prompt,
   format_lesson_summaries_message,
   format_mail_messages,
+  format_timetable_changes_message,
 )
-from waypost_mashov.models import HomeworkItem, IshurItem
+from waypost_mashov.models import (
+  HomeworkItem,
+  IshurItem,
+  TimetableDayDiff,
+  TimetableLesson,
+  TimetableSlotChange,
+  stable_content_hash,
+)
 from waypost_mashov.store import MashovStore
 
 SYNC_RUN_TIMEOUT = timedelta(minutes=3)
@@ -236,6 +244,11 @@ class MashovSyncAction(Action):
     if ishur_config is not None:
       sent_count += await self._sync_ishurim(
         context, gateway, store, student, ishur_config, behavior_items or [], group_jid, now
+      )
+
+    if self.config.timetable_changes_enabled():
+      sent_count += await self._sync_timetable_changes(
+        context, gateway, store, student, group_jid, now
       )
 
     return sent_count
@@ -532,6 +545,67 @@ class MashovSyncAction(Action):
       sent_count += 1
     return sent_count
 
+  async def _sync_timetable_changes(
+    self,
+    context: ActionContext,
+    gateway: MashovGateway,
+    store: MashovStore,
+    student: StudentConfig,
+    group_jid: str,
+    now: datetime,
+  ) -> int:
+    rule_key = self._rule_key()
+    all_lessons = await gateway.get_timetable(student.student_id)
+    by_day: dict[int, list[TimetableLesson]] = {}
+    for lesson in all_lessons:
+      by_day.setdefault(lesson.mashov_day, []).append(lesson)
+
+    previous_snapshots = await store.load_timetable_snapshots(rule_key, student.student_id)
+    current_snapshots: dict[int, tuple[list[TimetableLesson], str]] = {}
+    all_days = sorted(set(previous_snapshots) | set(by_day))
+
+    for mashov_day in all_days:
+      day_lessons = sorted(by_day.get(mashov_day, []), key=lambda item: item.lesson_number)
+      fingerprint = stable_content_hash(
+        *(
+          f"{lesson.lesson_number}|{lesson.subject}|{lesson.room}|{','.join(lesson.teachers)}"
+          for lesson in day_lessons
+        )
+      )
+      current_snapshots[mashov_day] = (day_lessons, fingerprint)
+
+    if not previous_snapshots:
+      await store.save_timetable_snapshots(
+        rule_key=rule_key,
+        student_id=student.student_id,
+        snapshots=current_snapshots,
+        now=now,
+      )
+      return 0
+
+    day_diffs: list[TimetableDayDiff] = []
+    for mashov_day in all_days:
+      previous_lessons, previous_hash = previous_snapshots.get(mashov_day, ([], ""))
+      current_lessons, current_hash = current_snapshots[mashov_day]
+      if previous_hash == current_hash:
+        continue
+      changes = _diff_day_lessons(previous_lessons, current_lessons)
+      if changes:
+        day_diffs.append(TimetableDayDiff(mashov_day=mashov_day, changes=tuple(changes)))
+
+    if not day_diffs:
+      return 0
+
+    message_text = format_timetable_changes_message(student.display_name(), day_diffs)
+    await context.whatsapp.send_text(self._target_account(), group_jid, message_text)
+    await store.save_timetable_snapshots(
+      rule_key=rule_key,
+      student_id=student.student_id,
+      snapshots=current_snapshots,
+      now=now,
+    )
+    return 1
+
   async def _sync_messages(
     self,
     context: ActionContext,
@@ -671,6 +745,33 @@ class MashovSyncAction(Action):
       "discover": _command_discover,
       "probe": _command_probe,
     }
+
+
+def _diff_day_lessons(
+  previous_lessons: list[TimetableLesson],
+  current_lessons: list[TimetableLesson],
+) -> list[TimetableSlotChange]:
+  """Compare one weekday's previous and current lessons slot-by-slot."""
+  previous_by_slot = {lesson.lesson_number: lesson for lesson in previous_lessons}
+  current_by_slot = {lesson.lesson_number: lesson for lesson in current_lessons}
+  changes: list[TimetableSlotChange] = []
+  for lesson_number in sorted(set(previous_by_slot) | set(current_by_slot)):
+    previous = previous_by_slot.get(lesson_number)
+    current = current_by_slot.get(lesson_number)
+    if previous is None or current is None:
+      changes.append(
+        TimetableSlotChange(lesson_number=lesson_number, previous=previous, current=current)
+      )
+      continue
+    if (
+      previous.subject != current.subject
+      or previous.room != current.room
+      or previous.teachers != current.teachers
+    ):
+      changes.append(
+        TimetableSlotChange(lesson_number=lesson_number, previous=previous, current=current)
+      )
+  return changes
 
 
 def _parse_cli_credentials(args: list[str], now: datetime) -> tuple[ResolvedCredentials, list[str]]:

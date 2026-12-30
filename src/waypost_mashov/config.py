@@ -215,6 +215,7 @@ class MashovSyncConfig(ActionConfig):
   grades: FeatureToggleConfig | None = None
   behavior: FeatureToggleConfig | None = None
   messages: FeatureToggleConfig | None = None
+  timetable_changes: FeatureToggleConfig | None = None
   seed_on_first_run: bool = True
 
   @field_validator(
@@ -224,6 +225,7 @@ class MashovSyncConfig(ActionConfig):
     "grades",
     "behavior",
     "messages",
+    "timetable_changes",
     mode="before",
   )
   @classmethod
@@ -290,6 +292,11 @@ class MashovSyncConfig(ActionConfig):
   def messages_enabled(self) -> bool:
     return self.messages.enabled if self.messages is not None else self.default_enabled
 
+  def timetable_changes_enabled(self) -> bool:
+    return (
+      self.timetable_changes.enabled if self.timetable_changes is not None else self.default_enabled
+    )
+
   def any_feature_enabled(self) -> bool:
     return (
       self.resolved_homework() is not None
@@ -298,6 +305,7 @@ class MashovSyncConfig(ActionConfig):
       or self.grades_enabled()
       or self.behavior_enabled()
       or self.messages_enabled()
+      or self.timetable_changes_enabled()
     )
 
   def get_poll_times(self) -> list[time]:

@@ -13,7 +13,7 @@ All features **default off** (`default_enabled: false`) and are enabled by provi
 - **`homework` (+ optional nested `calendar`):** Sends newly assigned homework to WhatsApp and optionally creates Google Calendar events via `gog`.
 - **`lesson_summaries` (*מה נלמד בשיעור*):** Polls hourly for newly entered lesson topics/summaries so you know what each child learned throughout the day.
 - **`ishur` (*אישורים* — permission forms & absence justifications):** Sends a WhatsApp prompt with details, a Mashov deep link, and a short tag (`[#abcdef]`). React with **👍** to approve directly in Mashov; the action reacts **✅** on success (or **❌** with error details).
-- **`grades`, `behavior`, `messages`:** Enable with `true` (or `{}`).
+- **`grades`, `behavior`, `messages`, `timetable_changes`:** Enable with `true` (or `{}`). `timetable_changes` compares each weekday's timetable against the previously stored week's schedule and sends a per-lesson diff when anything changes.
 
 ### 2. `mashov_morning_briefing` — Daily Morning Briefing
 
