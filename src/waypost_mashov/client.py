@@ -5,12 +5,15 @@ from __future__ import annotations
 import html
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from types import TracebackType
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, TypeVar
 
 from mashov import MashovClient, MashovError, MashovRequestError
+from mashov.models import MashovSession
+from waypost.api import RunLocks
 
 from waypost_mashov.credentials import ResolvedCredentials
 from waypost_mashov.models import (
@@ -24,6 +27,11 @@ from waypost_mashov.models import (
   MailMessageItem,
   TimetableLesson,
   stable_content_hash,
+)
+from waypost_mashov.session_store import (
+  PersistedSession,
+  SessionStore,
+  default_session_store,
 )
 
 log = logging.getLogger(__name__)
@@ -474,12 +482,63 @@ class MashovGateway(Protocol):
   async def raw_get(self, path: str) -> Any: ...
 
 
-class PyMashovGateway:
-  """Live Mashov gateway backed by `pymashov.MashovClient`."""
+_T = TypeVar("_T")
 
-  def __init__(self, credentials: ResolvedCredentials) -> None:
+
+@dataclass(frozen=True)
+class _SessionCacheKey:
+  base_url: str
+  semel: str
+  year: str
+  username: str
+
+
+@dataclass(frozen=True)
+class _CachedSession:
+  session: MashovSession
+  parent_user_id: str = ""
+
+
+_session_cache: dict[_SessionCacheKey, _CachedSession] = {}
+_session_locks = RunLocks()
+
+
+def clear_session_cache() -> None:
+  """Clear all cached Mashov sessions (primarily for tests)."""
+  _session_cache.clear()
+
+
+def _is_auth_expired_error(error: MashovRequestError) -> bool:
+  """True when Mashov rejected a request with HTTP 401 or 403 (expired session)."""
+  message = str(error)
+  return "failed (401)" in message or "failed (403)" in message
+
+
+class PyMashovGateway:
+  """Live Mashov gateway backed by `pymashov.MashovClient` with shared session reuse."""
+
+  def __init__(
+    self,
+    credentials: ResolvedCredentials,
+    *,
+    client_factory: Callable[..., Any] = MashovClient,
+    session_store: SessionStore | None = None,
+  ) -> None:
     self._credentials = credentials
-    self._client = MashovClient(
+    self._cache_key = _SessionCacheKey(
+      base_url=credentials.base_url.rstrip("/"),
+      semel=credentials.semel,
+      year=credentials.year,
+      username=credentials.username,
+    )
+    self._storage_key = (
+      f"{self._cache_key.semel}:{self._cache_key.year}:"
+      f"{self._cache_key.username}@{self._cache_key.base_url}"
+    )
+    self._session_store: SessionStore = (
+      session_store if session_store is not None else default_session_store()
+    )
+    self._client: Any = client_factory(
       username=credentials.username,
       password=credentials.password,
       semel=credentials.semel,
@@ -499,8 +558,57 @@ class PyMashovGateway:
   ) -> None:
     await self._client.__aexit__(exception_type, exception_value, traceback)
 
+  async def _ensure_session(self, *, force_refresh: bool = False) -> MashovSession:
+    """Reuse a cached or persisted `MashovSession`, logging in only when missing or expired."""
+    stale_session = self._client._session
+    if not force_refresh:
+      cached = _session_cache.get(self._cache_key)
+      if cached is not None:
+        self._client._session = cached.session
+        return cached.session
+
+    async with _session_locks:
+      cached = _session_cache.get(self._cache_key)
+      if cached is not None and (not force_refresh or cached.session is not stale_session):
+        self._client._session = cached.session
+        return cached.session
+
+      if not force_refresh:
+        persisted = self._session_store.load(self._storage_key)
+        if persisted is not None:
+          restored = _CachedSession(
+            session=persisted.to_mashov_session(),
+            parent_user_id=persisted.parent_user_id,
+          )
+          _session_cache[self._cache_key] = restored
+          self._client._session = restored.session
+          return restored.session
+
+      self._client._session = None
+      fresh_session = await self._client.login()
+      existing_parent_id = cached.parent_user_id if cached is not None else ""
+      updated = _CachedSession(session=fresh_session, parent_user_id=existing_parent_id)
+      _session_cache[self._cache_key] = updated
+      self._session_store.save(
+        self._storage_key,
+        PersistedSession.from_mashov_session(fresh_session, parent_user_id=existing_parent_id),
+      )
+      return fresh_session
+
+  async def _call_authenticated(self, operation: Callable[[], Awaitable[_T]]) -> _T:
+    """Run an authenticated Mashov call, transparently re-logging in once on 401/403."""
+    await self._ensure_session()
+    try:
+      return await operation()
+    except MashovRequestError as error:
+      if not _is_auth_expired_error(error):
+        raise
+      log.info("Mashov session expired; refreshing login and retrying request.")
+      await self._ensure_session(force_refresh=True)
+      return await operation()
+
   async def get_homework(self, student_id: str) -> list[HomeworkItem]:
-    raw_items = await self._client.get_homework(student_id)
+    raw_items = await self._call_authenticated(lambda: self._client.get_homework(student_id))
     return parse_homework_items(raw_items)
 
   async def get_lesson_summaries(
@@ -509,7 +617,7 @@ class PyMashovGateway:
     if history_endpoint.strip():
       path = history_endpoint.format(student_id=student_id)
       try:
-        response = await self._client.request("GET", path)
+        response = await self._call_authenticated(lambda: self._client.request("GET", path))
         summaries = parse_lesson_summaries(response.json())
         if summaries:
           return summaries
@@ -520,19 +628,21 @@ class PyMashovGateway:
           error,
         )
 
-    raw_homework = await self._client.get_homework(student_id)
+    raw_homework = await self._call_authenticated(lambda: self._client.get_homework(student_id))
     return parse_lesson_summaries(raw_homework)
 
   async def get_grades(self, student_id: str) -> list[GradeItem]:
-    raw_items = await self._client.get_grades(student_id)
+    raw_items = await self._call_authenticated(lambda: self._client.get_grades(student_id))
     return parse_grades(raw_items)
 
   async def get_behavior(self, student_id: str) -> list[BehaviorItem]:
-    raw_items = await self._client.get_behavior(student_id)
+    raw_items = await self._call_authenticated(lambda: self._client.get_behavior(student_id))
     return parse_behavior_items(raw_items)
 
   async def get_messages(self, *, take: int = 20) -> list[MailMessageItem]:
-    raw_items = await self._client.get_conversations(skip=0, take=take)
+    raw_items = await self._call_authenticated(
+      lambda: self._client.get_conversations(skip=0, take=take)
+    )
     return parse_mail_messages(raw_items)
 
   async def get_permission_forms(
@@ -544,23 +654,28 @@ class PyMashovGateway:
   ) -> list[IshurItem]:
     path = forms_endpoint.format(student_id=student_id)
     try:
-      response = await self._client.request("GET", path)
+      response = await self._call_authenticated(lambda: self._client.request("GET", path))
     except MashovRequestError as error:
       log.warning("Permission forms endpoint %s failed: %s", path, error)
       return []
     return parse_permission_forms(response.json(), deep_link_base_url=deep_link_base_url)
 
   async def get_timetable(self, student_id: str) -> list[TimetableLesson]:
-    raw_timetable = await self._client.get_timetable(student_id)
+    raw_timetable = await self._call_authenticated(lambda: self._client.get_timetable(student_id))
     raw_bells: Any = None
     try:
-      bells_response = await self._client.request("GET", "/api/bells")
+      bells_response = await self._call_authenticated(
+        lambda: self._client.request("GET", "/api/bells")
+      )
       raw_bells = bells_response.json()
     except MashovError:
       raw_bells = None
     return parse_timetable(raw_timetable, raw_bells)
 
   async def _resolve_parent_user_id(self) -> str:
+    cached = _session_cache.get(self._cache_key)
+    if cached is not None and cached.parent_user_id:
+      return cached.parent_user_id
     response = await self._client.public_request(
       "POST",
       "/api/login",
@@ -577,6 +692,16 @@ class PyMashovGateway:
       if isinstance(credential, Mapping):
         user_id = _string_field(credential, "userId", "id")
         if user_id:
+          current_cached = _session_cache.get(self._cache_key)
+          if current_cached is not None:
+            _session_cache[self._cache_key] = _CachedSession(
+              session=current_cached.session,
+              parent_user_id=user_id,
+            )
+            self._session_store.save(
+              self._storage_key,
+              PersistedSession.from_mashov_session(current_cached.session, parent_user_id=user_id),
+            )
           return user_id
     return ""
 
@@ -605,7 +730,7 @@ class PyMashovGateway:
         "answer": 1,
         "remark": "",
       }
-      await self._client.request("PUT", path, json=body)
+      await self._call_authenticated(lambda: self._client.request("PUT", path, json=body))
       return
     path = justification_approve_endpoint.format(student_id=student_id, item_id=item_id)
     body = {
@@ -614,7 +739,7 @@ class PyMashovGateway:
       "lessonDate": payload.get("lessonDate"),
       "justificationId": payload.get("justificationId", 1),
     }
-    await self._client.request("POST", path, json=body)
+    await self._call_authenticated(lambda: self._client.request("POST", path, json=body))
 
   async def discover_students(self) -> list[DiscoveredStudent]:
     response = await self._client.public_request(
@@ -655,5 +780,5 @@ class PyMashovGateway:
     return discovered
 
   async def raw_get(self, path: str) -> Any:
-    response = await self._client.request("GET", path)
+    response = await self._call_authenticated(lambda: self._client.request("GET", path))
     return response.json()
