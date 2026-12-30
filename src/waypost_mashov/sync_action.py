@@ -24,6 +24,7 @@ from waypost.api import (
   is_valid_email_address,
   to_non_agent_device,
 )
+from waypost.parsing import parse_clock_time, parse_time_range
 
 from waypost_mashov.client import (
   MashovGateway,
@@ -37,8 +38,6 @@ from waypost_mashov.config import (
   StudentConfig,
   active_python_weekdays,
   default_academic_year,
-  parse_clock_time,
-  parse_time_window,
   validate_days,
 )
 from waypost_mashov.credentials import (
@@ -114,7 +113,7 @@ class MashovSyncAction(Action):
       )
     if not is_placeholder(self.config.poll_window):
       try:
-        parse_time_window(self.config.poll_window)
+        parse_time_range(self.config.poll_window, field_name="poll_window", allow_equal=True)
       except ValueError as error:
         errors.append(str(error))
     if self.config.poll_interval_minutes <= 0:
@@ -134,7 +133,7 @@ class MashovSyncAction(Action):
           "homework.calendar.calendar_id is required when homework calendar sync is enabled"
         )
       try:
-        parse_clock_time(calendar.default_start_time)
+        parse_clock_time(calendar.default_start_time, field_name="default_start_time")
       except ValueError as error:
         errors.append(f"homework.calendar.default_start_time: {error}")
       if calendar.duration_minutes <= 0:
@@ -313,7 +312,7 @@ class MashovSyncAction(Action):
     if calendar is None or not calendar.calendar_id.strip():
       return ""
 
-    start_clock = parse_clock_time(calendar.default_start_time)
+    start_clock = parse_clock_time(calendar.default_start_time, field_name="default_start_time")
     target_date = item.due_date - timedelta(days=1) if item.due_date else now.date()
     if target_date < now.date():
       target_date = now.date()
