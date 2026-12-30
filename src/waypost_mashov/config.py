@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from waypost.api import ActionConfig, Defaults, is_placeholder
 
 WEEKDAY_TO_PYTHON: dict[str, int] = {
@@ -130,27 +130,12 @@ class StudentConfig(BaseModel):
     return self.name.strip() or self.student_id.strip()
 
 
-class FeedsConfig(BaseModel):
-  """Per-feed toggles for the hourly Mashov sync action."""
+class FeatureToggleConfig(BaseModel):
+  """Presence of this config enables the feature unless `enabled: false` is set."""
 
   model_config = ConfigDict(extra="forbid")
 
-  homework: bool = True
-  lesson_summaries: bool = True
-  ishurim: bool = True
-  grades: bool = True
-  behavior: bool = True
-  messages: bool = True
-
-  def any_enabled(self) -> bool:
-    return (
-      self.homework
-      or self.lesson_summaries
-      or self.ishurim
-      or self.grades
-      or self.behavior
-      or self.messages
-    )
+  enabled: bool = True
 
 
 class HomeworkCalendarConfig(BaseModel):
@@ -165,6 +150,31 @@ class HomeworkCalendarConfig(BaseModel):
   duration_minutes: int = 60
   reminder_minutes: int = 15
   summary_prefix: str = "שיעורי בית"
+
+
+class HomeworkConfig(BaseModel):
+  """Homework syncing settings; presence enables WhatsApp homework notifications."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  enabled: bool = True
+  calendar: HomeworkCalendarConfig | None = None
+
+  @field_validator("calendar", mode="before")
+  @classmethod
+  def _coerce_bool_calendar(cls, value: object) -> object:
+    if isinstance(value, bool):
+      return {"enabled": value}
+    return value
+
+
+class LessonSummariesConfig(BaseModel):
+  """Hourly lesson summary (what was taught) syncing settings."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  enabled: bool = True
+  history_endpoint: str = "/api/students/{student_id}/lessons_history"
 
 
 class IshurConfig(BaseModel):
@@ -185,7 +195,12 @@ class IshurConfig(BaseModel):
 
 
 class MashovSyncConfig(ActionConfig):
-  """Configuration for the `mashov_sync` hourly polling and reaction-approval action."""
+  """Configuration for the `mashov_sync` hourly polling and reaction-approval action.
+
+  Features default to off (`default_enabled: false`) and are enabled by providing their
+  nested config object (or `true` shorthand). Setting `default_enabled: true` enables any
+  omitted feature with its default settings while still allowing individual `false` overrides.
+  """
 
   credentials: MashovCredentialsConfig
   students: list[StudentConfig] = Field(default_factory=list)
@@ -193,14 +208,44 @@ class MashovSyncConfig(ActionConfig):
   poll_window: str = "08:00-21:00"
   poll_interval_minutes: int = 60
   poll_days: list[str] = Field(default_factory=lambda: list(DEFAULT_SCHOOL_DAYS))
-  feeds: FeedsConfig = Field(default_factory=FeedsConfig)
-  homework_calendar: HomeworkCalendarConfig = Field(default_factory=HomeworkCalendarConfig)
-  ishur: IshurConfig = Field(default_factory=IshurConfig)
-  lesson_history_endpoint: str = "/api/students/{student_id}/lessons_history"
+  default_enabled: bool = False
+  homework: HomeworkConfig | None = None
+  lesson_summaries: LessonSummariesConfig | None = None
+  ishur: IshurConfig | None = None
+  grades: FeatureToggleConfig | None = None
+  behavior: FeatureToggleConfig | None = None
+  messages: FeatureToggleConfig | None = None
   seed_on_first_run: bool = True
 
+  @field_validator(
+    "homework",
+    "lesson_summaries",
+    "ishur",
+    "grades",
+    "behavior",
+    "messages",
+    mode="before",
+  )
+  @classmethod
+  def _coerce_bool_feature(cls, value: object) -> object:
+    if isinstance(value, bool):
+      return {"enabled": value}
+    return value
+
   def with_defaults(self, defaults: Defaults) -> Self:
-    calendar = self.homework_calendar
+    homework = self.homework
+    if homework is None:
+      if not self.default_enabled:
+        return self
+      homework = HomeworkConfig(calendar=HomeworkCalendarConfig())
+
+    calendar = homework.calendar
+    if calendar is None and self.default_enabled:
+      calendar = HomeworkCalendarConfig()
+
+    if calendar is None:
+      return self
+
     updated_calendar = calendar.model_copy(
       update={
         "google_account": calendar.google_account or defaults.google_account,
@@ -209,7 +254,51 @@ class MashovSyncConfig(ActionConfig):
         ),
       }
     )
-    return self.model_copy(update={"homework_calendar": updated_calendar})
+    return self.model_copy(
+      update={"homework": homework.model_copy(update={"calendar": updated_calendar})}
+    )
+
+  def resolved_homework(self) -> HomeworkConfig | None:
+    if self.homework is not None:
+      return self.homework if self.homework.enabled else None
+    return HomeworkConfig() if self.default_enabled else None
+
+  def resolved_homework_calendar(self) -> HomeworkCalendarConfig | None:
+    homework = self.resolved_homework()
+    if homework is None:
+      return None
+    if homework.calendar is not None:
+      return homework.calendar if homework.calendar.enabled else None
+    return HomeworkCalendarConfig() if self.default_enabled else None
+
+  def resolved_lesson_summaries(self) -> LessonSummariesConfig | None:
+    if self.lesson_summaries is not None:
+      return self.lesson_summaries if self.lesson_summaries.enabled else None
+    return LessonSummariesConfig() if self.default_enabled else None
+
+  def resolved_ishur(self) -> IshurConfig | None:
+    if self.ishur is not None:
+      return self.ishur if self.ishur.enabled else None
+    return IshurConfig() if self.default_enabled else None
+
+  def grades_enabled(self) -> bool:
+    return self.grades.enabled if self.grades is not None else self.default_enabled
+
+  def behavior_enabled(self) -> bool:
+    return self.behavior.enabled if self.behavior is not None else self.default_enabled
+
+  def messages_enabled(self) -> bool:
+    return self.messages.enabled if self.messages is not None else self.default_enabled
+
+  def any_feature_enabled(self) -> bool:
+    return (
+      self.resolved_homework() is not None
+      or self.resolved_lesson_summaries() is not None
+      or self.resolved_ishur() is not None
+      or self.grades_enabled()
+      or self.behavior_enabled()
+      or self.messages_enabled()
+    )
 
   def get_poll_times(self) -> list[time]:
     if is_placeholder(self.poll_window):

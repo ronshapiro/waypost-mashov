@@ -6,12 +6,14 @@ Standalone custom action plugin for [`waypost`](https://github.com/ronshapiro/wa
 
 ### 1. `mashov_sync` — Hourly Incremental Poller & Ishur Approval Handler
 
-Polls Mashov on a configurable interval window (default: every 60 minutes, `08:00-21:00`, Sun–Fri), deduplicates against SQLite, and sends WhatsApp updates only for newly added or updated items:
+Polls Mashov on a configurable interval window (default: every 60 minutes, `08:00-21:00`, Sun–Fri), deduplicates against SQLite, and sends WhatsApp updates only for newly added or updated items.
 
-- **Lesson summaries (*מה נלמד בשיעור*):** Polls hourly for newly entered lesson topics/summaries so you know what each child learned throughout the day.
-- **Homework + Google Calendar:** Sends newly assigned homework to WhatsApp and automatically creates Google Calendar events via `gog`.
-- **Ishurim (*אישורים* — permission forms & absence justifications):** Sends a WhatsApp prompt with details, a Mashov deep link, and a short tag (`[#abcdef]`). React with **👍** to approve directly in Mashov; the action reacts **✅** on success (or **❌** with error details).
-- **Grades, Behavior/Attendance, and Mashov Mail:** Toggleable per rule via `feeds:`.
+All features **default off** (`default_enabled: false`) and are enabled by providing their nested config block (or `true` shorthand). Set `default_enabled: true` if you want every feature enabled by default and only override the ones you want disabled (`false`).
+
+- **`homework` (+ optional nested `calendar`):** Sends newly assigned homework to WhatsApp and optionally creates Google Calendar events via `gog`.
+- **`lesson_summaries` (*מה נלמד בשיעור*):** Polls hourly for newly entered lesson topics/summaries so you know what each child learned throughout the day.
+- **`ishur` (*אישורים* — permission forms & absence justifications):** Sends a WhatsApp prompt with details, a Mashov deep link, and a short tag (`[#abcdef]`). React with **👍** to approve directly in Mashov; the action reacts **✅** on success (or **❌** with error details).
+- **`grades`, `behavior`, `messages`:** Enable with `true` (or `{}`).
 
 ### 2. `mashov_morning_briefing` — Daily Morning Briefing
 
@@ -53,6 +55,7 @@ plugins:
 rules:
   - group_jid: "120363000000000000@g.us"
     actions:
+      # Opt-in style: only configured features run (everything else defaults off)
       - mashov_sync:
           credentials:
             semel: "123456"
@@ -66,24 +69,20 @@ rules:
           poll_interval_minutes: 60
           poll_days: ["sun", "mon", "tue", "wed", "thu", "fri"]
           seed_on_first_run: true
-          feeds:
-            homework: true
-            lesson_summaries: true
-            ishurim: true
-            grades: true
-            behavior: true
-            messages: true
-          homework_calendar:
-            enabled: true
-            default_start_time: "17:00"
-            duration_minutes: 60
-            reminder_minutes: 15
+          homework:
+            calendar:
+              default_start_time: "17:00"
+              duration_minutes: 60
+              reminder_minutes: 15
+          lesson_summaries: true
           ishur:
-            enabled: true
             permission_forms: true
             absence_justifications: true
             allowed_approvers:
               - "+972501234567"
+          grades: true
+          behavior: true
+          messages: true
 
       - mashov_morning_briefing:
           credentials:
@@ -94,6 +93,20 @@ rules:
               name: "נועה"
           schedule_time: "07:00"
           days: ["sun", "mon", "tue", "wed", "thu", "fri"]
+```
+
+Alternatively, enable every feature by default and disable only what you don't want:
+
+```yaml
+- mashov_sync:
+    credentials:
+      semel: "123456"
+      username: "123456789"
+    students:
+      - student_id: "00000000-0000-0000-0000-000000000001"
+        name: "נועה"
+    default_enabled: true
+    grades: false
 ```
 
 ## Development

@@ -20,9 +20,10 @@ from waypost.api import (
 
 from waypost_mashov.briefing_action import MashovMorningBriefingAction
 from waypost_mashov.config import (
-  FeedsConfig,
   HomeworkCalendarConfig,
+  HomeworkConfig,
   IshurConfig,
+  LessonSummariesConfig,
   MashovCredentialsConfig,
   MashovMorningBriefingConfig,
   MashovSyncConfig,
@@ -251,19 +252,13 @@ async def test_sync_seeds_first_run_then_sends_new_homework_and_lesson_summary(
   config = MashovSyncConfig(
     credentials=MashovCredentialsConfig(semel="123456", username="111", keychain_service=""),
     students=[StudentConfig(student_id="child-1", name="נועה")],
-    feeds=FeedsConfig(
-      homework=True,
-      lesson_summaries=True,
-      ishurim=False,
-      grades=False,
-      behavior=False,
-      messages=False,
+    homework=HomeworkConfig(
+      calendar=HomeworkCalendarConfig(
+        google_account="parent@example.com",
+        calendar_id="primary",
+      )
     ),
-    homework_calendar=HomeworkCalendarConfig(
-      enabled=True,
-      google_account="parent@example.com",
-      calendar_id="primary",
-    ),
+    lesson_summaries=LessonSummariesConfig(),
     seed_on_first_run=True,
   )
   action = MashovSyncAction(
@@ -326,16 +321,7 @@ async def test_ishur_prompt_and_thumbs_up_approval_flow(
   config = MashovSyncConfig(
     credentials=MashovCredentialsConfig(semel="123456", username="111", keychain_service=""),
     students=[StudentConfig(student_id="child-1", name="נועה")],
-    feeds=FeedsConfig(
-      homework=False,
-      lesson_summaries=False,
-      ishurim=True,
-      grades=False,
-      behavior=False,
-      messages=False,
-    ),
     ishur=IshurConfig(
-      enabled=True,
       permission_forms=True,
       absence_justifications=False,
       allowed_approvers=["+972501234567"],

@@ -8,6 +8,9 @@ import pytest
 from waypost.api import Defaults
 
 from waypost_mashov.config import (
+  HomeworkCalendarConfig,
+  HomeworkConfig,
+  IshurConfig,
   MashovCredentialsConfig,
   MashovSyncConfig,
   StudentConfig,
@@ -28,16 +31,92 @@ def test_default_academic_year_rolls_over_in_september() -> None:
   assert default_academic_year(datetime(2026, 12, 30, tzinfo=UTC)) == "2027"
 
 
-def test_sync_config_inherits_google_defaults() -> None:
+def test_features_default_off_unless_configured() -> None:
   config = MashovSyncConfig(
     credentials=MashovCredentialsConfig(semel="123456", username="111"),
     students=[StudentConfig(student_id="student-1", name="Noa")],
   )
+  assert not config.any_feature_enabled()
+  assert config.resolved_homework() is None
+  assert config.resolved_homework_calendar() is None
+  assert config.resolved_lesson_summaries() is None
+  assert config.resolved_ishur() is None
+  assert not config.grades_enabled()
+  assert not config.behavior_enabled()
+  assert not config.messages_enabled()
+
+
+def test_nested_configs_and_bool_shorthand_imply_enabled() -> None:
+  config = MashovSyncConfig.model_validate(
+    {
+      "credentials": {"semel": "123456", "username": "111"},
+      "students": [{"student_id": "student-1", "name": "Noa"}],
+      "homework": {"calendar": {"default_start_time": "18:00"}},
+      "lesson_summaries": True,
+      "ishur": {"allowed_approvers": ["+972501234567"]},
+      "grades": True,
+    }
+  )
+  assert config.any_feature_enabled()
+  assert config.resolved_homework() is not None
+  calendar = config.resolved_homework_calendar()
+  assert calendar is not None
+  assert calendar.default_start_time == "18:00"
+  assert config.resolved_lesson_summaries() is not None
+  assert config.resolved_ishur() is not None
+  assert config.grades_enabled()
+  assert not config.behavior_enabled()
+  assert not config.messages_enabled()
+
+
+def test_default_enabled_true_enables_omitted_features_with_explicit_false_override() -> None:
+  config = MashovSyncConfig.model_validate(
+    {
+      "credentials": {"semel": "123456", "username": "111"},
+      "students": [{"student_id": "student-1", "name": "Noa"}],
+      "default_enabled": True,
+      "grades": False,
+      "homework": {"calendar": False},
+    }
+  )
+  assert config.resolved_homework() is not None
+  assert config.resolved_homework_calendar() is None
+  assert config.resolved_lesson_summaries() is not None
+  assert config.resolved_ishur() is not None
+  assert not config.grades_enabled()
+  assert config.behavior_enabled()
+  assert config.messages_enabled()
+
+
+def test_sync_config_inherits_google_defaults() -> None:
+  config = MashovSyncConfig(
+    credentials=MashovCredentialsConfig(semel="123456", username="111"),
+    students=[StudentConfig(student_id="student-1", name="Noa")],
+    homework=HomeworkConfig(calendar=HomeworkCalendarConfig()),
+    ishur=IshurConfig(),
+  )
   merged = config.with_defaults(
     Defaults(google_account="parent@example.com", google_calendar_id="family-cal")
   )
-  assert merged.homework_calendar.google_account == "parent@example.com"
-  assert merged.homework_calendar.calendar_id == "family-cal"
+  calendar = merged.resolved_homework_calendar()
+  assert calendar is not None
+  assert calendar.google_account == "parent@example.com"
+  assert calendar.calendar_id == "family-cal"
+
+
+def test_sync_config_default_enabled_inherits_google_defaults() -> None:
+  config = MashovSyncConfig(
+    credentials=MashovCredentialsConfig(semel="123456", username="111"),
+    students=[StudentConfig(student_id="student-1", name="Noa")],
+    default_enabled=True,
+  )
+  merged = config.with_defaults(
+    Defaults(google_account="parent@example.com", google_calendar_id="family-cal")
+  )
+  calendar = merged.resolved_homework_calendar()
+  assert calendar is not None
+  assert calendar.google_account == "parent@example.com"
+  assert calendar.calendar_id == "family-cal"
 
 
 def test_resolve_credentials_from_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
