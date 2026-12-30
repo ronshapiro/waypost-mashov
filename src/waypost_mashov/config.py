@@ -7,6 +7,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from waypost.api import ActionConfig, Defaults, is_placeholder
+from waypost.parsing import parse_clock_time, parse_time_range
 
 WEEKDAY_TO_PYTHON: dict[str, int] = {
   "mon": 0,
@@ -22,37 +23,11 @@ DEFAULT_SCHOOL_DAYS: list[str] = ["sun", "mon", "tue", "wed", "thu", "fri"]
 DEFAULT_APPROVAL_EMOJIS: list[str] = ["👍", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿"]
 
 
-def parse_clock_time(raw_value: str) -> time:
-  """Parse a 24-hour 'HH:MM' local clock time."""
-  text = raw_value.strip()
-  parts = text.split(":")
-  if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-    raise ValueError(f"invalid time {raw_value!r}; expected 'HH:MM'")
-  hour = int(parts[0])
-  minute = int(parts[1])
-  if not (0 <= hour <= 23 and 0 <= minute <= 59):
-    raise ValueError(f"invalid time {raw_value!r}; hour must be 00-23 and minute 00-59")
-  return time(hour=hour, minute=minute)
-
-
-def parse_time_window(raw_window: str) -> tuple[time, time]:
-  """Parse a 'HH:MM-HH:MM' local time window (start <= end)."""
-  text = raw_window.strip()
-  start_raw, separator, end_raw = text.partition("-")
-  if not separator:
-    raise ValueError(f"invalid poll_window {raw_window!r}; expected 'HH:MM-HH:MM'")
-  start_time = parse_clock_time(start_raw)
-  end_time = parse_clock_time(end_raw)
-  if start_time > end_time:
-    raise ValueError(f"invalid poll_window {raw_window!r}; start must not be after end")
-  return start_time, end_time
-
-
 def expand_poll_times(raw_window: str, interval_minutes: int) -> list[time]:
   """Expand a 'HH:MM-HH:MM' window and minute interval into daily schedule clock times."""
   if interval_minutes <= 0:
     raise ValueError("poll_interval_minutes must be positive")
-  start_time, end_time = parse_time_window(raw_window)
+  start_time, end_time = parse_time_range(raw_window, field_name="poll_window", allow_equal=True)
   anchor = datetime(2026, 1, 1, start_time.hour, start_time.minute)
   limit = datetime(2026, 1, 1, end_time.hour, end_time.minute)
   step = timedelta(minutes=interval_minutes)
@@ -326,4 +301,4 @@ class MashovMorningBriefingConfig(ActionConfig):
   include_homework_due_today: bool = True
 
   def get_schedule_time(self) -> time:
-    return parse_clock_time(self.schedule_time)
+    return parse_clock_time(self.schedule_time, field_name="schedule_time")
