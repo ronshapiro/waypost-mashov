@@ -1516,7 +1516,7 @@ wheels = [
 [[package]]
 name = "waypost"
 version = "0.1.0"
-source = { git = "https://github.com/ronshapiro/waypost.git?subdirectory=python#083ab1c99c9d2f164d7cdaf0814a0887db792269" }
+source = { git = "https://github.com/ronshapiro/waypost.git?subdirectory=python#d97f6fc37fbe9c45f426da6a353b1bce7936cefa" }
 dependencies = [
     { name = "aiohttp" },
     { name = "markdown-it-py" },
