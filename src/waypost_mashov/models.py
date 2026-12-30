@@ -168,6 +168,23 @@ class TimetableLesson:
 
 
 @dataclass(frozen=True)
+class TimetableSlotChange:
+  """One changed, added, or removed lesson slot compared to the previous timetable."""
+
+  lesson_number: int
+  previous: TimetableLesson | None
+  current: TimetableLesson | None
+
+
+@dataclass(frozen=True)
+class TimetableDayDiff:
+  """All timetable changes detected for one weekday."""
+
+  mashov_day: int
+  changes: tuple[TimetableSlotChange, ...]
+
+
+@dataclass(frozen=True)
 class DiscoveredStudent:
   """Student metadata returned by the Mashov login response."""
 

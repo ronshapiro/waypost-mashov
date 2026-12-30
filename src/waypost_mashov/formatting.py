@@ -13,6 +13,7 @@ from waypost_mashov.models import (
   IshurKind,
   LessonSummaryItem,
   MailMessageItem,
+  TimetableDayDiff,
   TimetableLesson,
 )
 
@@ -125,6 +126,45 @@ def format_mail_messages(items: list[MailMessageItem]) -> str:
     if item.body:
       snippet = item.body if len(item.body) <= 400 else item.body[:397] + "..."
       lines.append(f"  {snippet}")
+  return "\n".join(lines)
+
+
+MASHOV_DAY_NAMES_HE: dict[int, str] = {
+  1: "יום ראשון",
+  2: "יום שני",
+  3: "יום שלישי",
+  4: "יום רביעי",
+  5: "יום חמישי",
+  6: "יום שישי",
+  7: "שבת",
+}
+
+
+def _lesson_label(lesson: TimetableLesson) -> str:
+  room_part = f" [חדר {lesson.room}]" if lesson.room else ""
+  teachers_part = f" ({', '.join(lesson.teachers)})" if lesson.teachers else ""
+  return f"{lesson.subject}{room_part}{teachers_part}"
+
+
+def format_timetable_changes_message(
+  student_name: str,
+  day_diffs: list[TimetableDayDiff],
+) -> str:
+  """Format per-day timetable differences compared to the previous week's schedule."""
+  lines = [f"📅 *שינויים במערכת השעות — {student_name}*"]
+  for day_diff in day_diffs:
+    day_label = MASHOV_DAY_NAMES_HE.get(day_diff.mashov_day, f"יום {day_diff.mashov_day}")
+    lines.append(f"\n*{day_label}:*")
+    for change in day_diff.changes:
+      if change.previous is None and change.current is not None:
+        lines.append(f"  • שיעור {change.lesson_number}: נוסף {_lesson_label(change.current)}")
+      elif change.previous is not None and change.current is None:
+        lines.append(f"  • שיעור {change.lesson_number}: בוטל {_lesson_label(change.previous)}")
+      elif change.previous is not None and change.current is not None:
+        lines.append(
+          f"  • שיעור {change.lesson_number}: "
+          f"{_lesson_label(change.previous)} ← {_lesson_label(change.current)}"
+        )
   return "\n".join(lines)
 
 

@@ -394,6 +394,54 @@ async def test_ishur_prompt_and_thumbs_up_approval_flow(
 
 
 @pytest.mark.asyncio
+async def test_timetable_changes_seeds_then_reports_per_day_diff(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv("MASHOV_PASSWORD", "secret")
+  gateway = FakeGateway(
+    timetable=[
+      TimetableLesson(mashov_day=1, lesson_number=1, subject="עברית"),
+      TimetableLesson(mashov_day=1, lesson_number=2, subject="מתמטיקה"),
+      TimetableLesson(mashov_day=2, lesson_number=1, subject="אנגלית"),
+    ]
+  )
+  config = MashovSyncConfig.model_validate(
+    {
+      "credentials": {"semel": "123456", "username": "111", "keychain_service": ""},
+      "students": [{"student_id": "child-1", "name": "נועה"}],
+      "timetable_changes": True,
+    }
+  )
+  action = MashovSyncAction(
+    config,
+    RuleInfo(group_jid="120363000000000000@g.us", index=1),
+    gateway_factory=lambda credentials: gateway,
+  )
+  context = FakeContext(datetime(2026, 12, 30, 14, 0, tzinfo=UTC))
+
+  # First poll records baseline silently
+  assert await action.poll_once(context) == 0  # type: ignore[arg-type]
+  assert not context.whatsapp.sent_texts
+
+  # Unchanged second poll sends nothing
+  assert await action.poll_once(context) == 0  # type: ignore[arg-type]
+
+  # Sunday lesson 2 changes from מתמטיקה to מדעים and lesson 3 is added
+  gateway.timetable = [
+    TimetableLesson(mashov_day=1, lesson_number=1, subject="עברית"),
+    TimetableLesson(mashov_day=1, lesson_number=2, subject="מדעים"),
+    TimetableLesson(mashov_day=1, lesson_number=3, subject="אומנות"),
+    TimetableLesson(mashov_day=2, lesson_number=1, subject="אנגלית"),
+  ]
+  assert await action.poll_once(context) == 1  # type: ignore[arg-type]
+  diff_text = context.whatsapp.sent_texts[-1][2]
+  assert "יום ראשון" in diff_text
+  assert "מתמטיקה ← מדעים" in diff_text
+  assert "נוסף אומנות" in diff_text
+  assert "יום שני" not in diff_text
+
+
+@pytest.mark.asyncio
 async def test_morning_briefing_sends_todays_lessons_and_due_homework(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
