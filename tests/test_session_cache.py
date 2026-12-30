@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from mashov.models import MashovSession
 
 from waypost_mashov.client import PyMashovGateway, clear_session_cache
 from waypost_mashov.credentials import ResolvedCredentials
+from waypost_mashov.session_store import FileSessionStore, PersistedSession
 
 
 class FakeMashovClient:
@@ -63,13 +65,16 @@ def _credentials() -> ResolvedCredentials:
 
 
 @pytest.mark.asyncio
-async def test_session_reused_across_sequential_and_concurrent_gateways() -> None:
+async def test_session_reused_across_sequential_and_concurrent_gateways(tmp_path: Path) -> None:
   clear_session_cache()
   FakeMashovClient.login_count = 0
   FakeMashovClient.expired_tokens.clear()
+  store = FileSessionStore(tmp_path)
 
   async def fetch_once() -> int:
-    async with PyMashovGateway(_credentials(), client_factory=FakeMashovClient) as gateway:
+    async with PyMashovGateway(
+      _credentials(), client_factory=FakeMashovClient, session_store=store
+    ) as gateway:
       items = await gateway.get_homework("student-1")
       return len(items)
 
@@ -82,19 +87,75 @@ async def test_session_reused_across_sequential_and_concurrent_gateways() -> Non
 
 
 @pytest.mark.asyncio
-async def test_expired_session_triggers_single_relogin_and_retry() -> None:
+async def test_persisted_session_avoids_login_after_restart(tmp_path: Path) -> None:
   clear_session_cache()
   FakeMashovClient.login_count = 0
   FakeMashovClient.expired_tokens.clear()
+  store = FileSessionStore(tmp_path)
 
-  async with PyMashovGateway(_credentials(), client_factory=FakeMashovClient) as gateway:
-    items = await gateway.get_homework("student-1")
-    assert len(items) == 1
+  # First process logs in and persists session
+  async with PyMashovGateway(
+    _credentials(), client_factory=FakeMashovClient, session_store=store
+  ) as gateway:
+    assert len(await gateway.get_homework("student-1")) == 1
   assert FakeMashovClient.login_count == 1
 
+  # Simulate daemon restart by clearing in-memory cache
+  clear_session_cache()
+
+  # Second process restores persisted session with zero logins
+  async with PyMashovGateway(
+    _credentials(), client_factory=FakeMashovClient, session_store=store
+  ) as gateway:
+    assert len(await gateway.get_homework("student-1")) == 1
+  assert FakeMashovClient.login_count == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_persisted_session_relogs_in_and_updates_store(tmp_path: Path) -> None:
+  clear_session_cache()
+  FakeMashovClient.login_count = 0
+  FakeMashovClient.expired_tokens.clear()
+  store = FileSessionStore(tmp_path)
+
+  async with PyMashovGateway(
+    _credentials(), client_factory=FakeMashovClient, session_store=store
+  ) as gateway:
+    assert len(await gateway.get_homework("student-1")) == 1
+  assert FakeMashovClient.login_count == 1
+
+  # Simulate restart after server expired the old session token
+  clear_session_cache()
   FakeMashovClient.expired_tokens.add("csrf-1")
 
-  async with PyMashovGateway(_credentials(), client_factory=FakeMashovClient) as gateway:
-    items = await gateway.get_homework("student-1")
-    assert len(items) == 1
+  async with PyMashovGateway(
+    _credentials(), client_factory=FakeMashovClient, session_store=store
+  ) as gateway:
+    assert len(await gateway.get_homework("student-1")) == 1
   assert FakeMashovClient.login_count == 2
+
+  # Another restart now loads the refreshed token (csrf-2) with zero logins
+  clear_session_cache()
+  async with PyMashovGateway(
+    _credentials(), client_factory=FakeMashovClient, session_store=store
+  ) as gateway:
+    assert len(await gateway.get_homework("student-1")) == 1
+  assert FakeMashovClient.login_count == 2
+
+
+def test_file_session_store_round_trip_and_permissions(tmp_path: Path) -> None:
+  store = FileSessionStore(tmp_path / "sessions")
+  original = PersistedSession(
+    csrf_header_token="csrf-abc",
+    cookie_header="MashovAuthToken=xyz",
+    base_url="https://web.mashov.info",
+    year="2027",
+    parent_user_id="parent-123",
+  )
+  store.save("416982:2027:user@https://web.mashov.info", original)
+  loaded = store.load("416982:2027:user@https://web.mashov.info")
+  assert loaded == original
+
+  files = list((tmp_path / "sessions").glob("*.json"))
+  assert len(files) == 1
+  assert (files[0].stat().st_mode & 0o777) == 0o600

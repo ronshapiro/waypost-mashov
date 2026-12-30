@@ -28,6 +28,11 @@ from waypost_mashov.models import (
   TimetableLesson,
   stable_content_hash,
 )
+from waypost_mashov.session_store import (
+  PersistedSession,
+  SessionStore,
+  default_session_store,
+)
 
 log = logging.getLogger(__name__)
 
@@ -517,6 +522,7 @@ class PyMashovGateway:
     credentials: ResolvedCredentials,
     *,
     client_factory: Callable[..., Any] = MashovClient,
+    session_store: SessionStore | None = None,
   ) -> None:
     self._credentials = credentials
     self._cache_key = _SessionCacheKey(
@@ -524,6 +530,13 @@ class PyMashovGateway:
       semel=credentials.semel,
       year=credentials.year,
       username=credentials.username,
+    )
+    self._storage_key = (
+      f"{self._cache_key.semel}:{self._cache_key.year}:"
+      f"{self._cache_key.username}@{self._cache_key.base_url}"
+    )
+    self._session_store: SessionStore = (
+      session_store if session_store is not None else default_session_store()
     )
     self._client: Any = client_factory(
       username=credentials.username,
@@ -546,7 +559,7 @@ class PyMashovGateway:
     await self._client.__aexit__(exception_type, exception_value, traceback)
 
   async def _ensure_session(self, *, force_refresh: bool = False) -> MashovSession:
-    """Reuse a cached `MashovSession` across polls and rules, logging in only when needed."""
+    """Reuse a cached or persisted `MashovSession`, logging in only when missing or expired."""
     stale_session = self._client._session
     if not force_refresh:
       cached = _session_cache.get(self._cache_key)
@@ -560,12 +573,25 @@ class PyMashovGateway:
         self._client._session = cached.session
         return cached.session
 
+      if not force_refresh:
+        persisted = self._session_store.load(self._storage_key)
+        if persisted is not None:
+          restored = _CachedSession(
+            session=persisted.to_mashov_session(),
+            parent_user_id=persisted.parent_user_id,
+          )
+          _session_cache[self._cache_key] = restored
+          self._client._session = restored.session
+          return restored.session
+
       self._client._session = None
       fresh_session = await self._client.login()
       existing_parent_id = cached.parent_user_id if cached is not None else ""
-      _session_cache[self._cache_key] = _CachedSession(
-        session=fresh_session,
-        parent_user_id=existing_parent_id,
+      updated = _CachedSession(session=fresh_session, parent_user_id=existing_parent_id)
+      _session_cache[self._cache_key] = updated
+      self._session_store.save(
+        self._storage_key,
+        PersistedSession.from_mashov_session(fresh_session, parent_user_id=existing_parent_id),
       )
       return fresh_session
 
@@ -671,6 +697,10 @@ class PyMashovGateway:
             _session_cache[self._cache_key] = _CachedSession(
               session=current_cached.session,
               parent_user_id=user_id,
+            )
+            self._session_store.save(
+              self._storage_key,
+              PersistedSession.from_mashov_session(current_cached.session, parent_user_id=user_id),
             )
           return user_id
     return ""
