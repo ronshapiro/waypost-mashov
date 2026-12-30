@@ -31,6 +31,8 @@ from waypost_mashov.client import (
   build_absence_ishur_items,
 )
 from waypost_mashov.config import (
+  IshurConfig,
+  LessonSummariesConfig,
   MashovSyncConfig,
   StudentConfig,
   active_python_weekdays,
@@ -96,8 +98,12 @@ class MashovSyncAction(Action):
     for index, student in enumerate(self.config.students, start=1):
       if not student.student_id.strip():
         errors.append(f"students[{index}].student_id must not be empty")
-    if not self.config.feeds.any_enabled():
-      errors.append(f"action {self.type_name!r} must enable at least one feed")
+    if not self.config.any_feature_enabled():
+      errors.append(
+        f"action {self.type_name!r} must enable at least one feature "
+        "(configure homework, lesson_summaries, ishur, grades, behavior, messages, "
+        "or set default_enabled: true)"
+      )
     if not is_placeholder(self.config.poll_window):
       try:
         parse_time_window(self.config.poll_window)
@@ -111,22 +117,22 @@ class MashovSyncAction(Action):
     if account and not app.has_account(account):
       errors.append(f"whatsapp account {account!r} not found in configured accounts")
 
-    calendar = self.config.homework_calendar
-    if self.config.feeds.homework and calendar.enabled:
+    calendar = self.config.resolved_homework_calendar()
+    if calendar is not None:
       if calendar.google_account and not is_valid_email_address(calendar.google_account):
-        errors.append(f"invalid homework_calendar.google_account {calendar.google_account!r}")
+        errors.append(f"invalid homework.calendar.google_account {calendar.google_account!r}")
       if not calendar.calendar_id.strip():
         errors.append(
-          "homework_calendar.calendar_id is required when homework calendar sync is enabled"
+          "homework.calendar.calendar_id is required when homework calendar sync is enabled"
         )
       try:
         parse_clock_time(calendar.default_start_time)
       except ValueError as error:
-        errors.append(f"homework_calendar.default_start_time: {error}")
+        errors.append(f"homework.calendar.default_start_time: {error}")
       if calendar.duration_minutes <= 0:
-        errors.append("homework_calendar.duration_minutes must be positive")
+        errors.append("homework.calendar.duration_minutes must be positive")
       if calendar.reminder_minutes < 0:
-        errors.append("homework_calendar.reminder_minutes must be non-negative")
+        errors.append("homework.calendar.reminder_minutes must be non-negative")
     return errors
 
   def wants_message(self, message: MessagePreview) -> bool:
@@ -189,7 +195,7 @@ class MashovSyncAction(Action):
       async with self._gateway_factory(credentials) as gateway:
         for student in self.config.students:
           sent_count += await self._sync_student(context, gateway, store, student, group_jid, now)
-        if self.config.feeds.messages:
+        if self.config.messages_enabled():
           sent_count += await self._sync_messages(context, gateway, store, group_jid, now)
 
       return sent_count
@@ -204,31 +210,32 @@ class MashovSyncAction(Action):
     now: datetime,
   ) -> int:
     sent_count = 0
-    feeds = self.config.feeds
+    homework_config = self.config.resolved_homework()
+    summaries_config = self.config.resolved_lesson_summaries()
+    ishur_config = self.config.resolved_ishur()
 
-    if feeds.homework:
+    if homework_config is not None:
       sent_count += await self._sync_homework(context, gateway, store, student, group_jid, now)
-    if feeds.lesson_summaries:
+    if summaries_config is not None:
       sent_count += await self._sync_lesson_summaries(
-        context, gateway, store, student, group_jid, now
+        context, gateway, store, student, summaries_config, group_jid, now
       )
-    if feeds.grades:
+    if self.config.grades_enabled():
       sent_count += await self._sync_grades(context, gateway, store, student, group_jid, now)
 
-    behavior_items = None
-    if feeds.behavior or (
-      feeds.ishurim and self.config.ishur.enabled and self.config.ishur.absence_justifications
-    ):
-      behavior_items = await gateway.get_behavior(student.student_id)
+    needs_behavior = self.config.behavior_enabled() or (
+      ishur_config is not None and ishur_config.absence_justifications
+    )
+    behavior_items = await gateway.get_behavior(student.student_id) if needs_behavior else None
 
-    if feeds.behavior and behavior_items is not None:
+    if self.config.behavior_enabled() and behavior_items is not None:
       sent_count += await self._sync_behavior(
         context, store, student, behavior_items, group_jid, now
       )
 
-    if feeds.ishurim and self.config.ishur.enabled:
+    if ishur_config is not None:
       sent_count += await self._sync_ishurim(
-        context, gateway, store, student, behavior_items or [], group_jid, now
+        context, gateway, store, student, ishur_config, behavior_items or [], group_jid, now
       )
 
     return sent_count
@@ -289,8 +296,8 @@ class MashovSyncAction(Action):
     item: HomeworkItem,
     now: datetime,
   ) -> str:
-    calendar = self.config.homework_calendar
-    if not calendar.enabled or not calendar.calendar_id.strip():
+    calendar = self.config.resolved_homework_calendar()
+    if calendar is None or not calendar.calendar_id.strip():
       return ""
 
     start_clock = parse_clock_time(calendar.default_start_time)
@@ -334,6 +341,7 @@ class MashovSyncAction(Action):
     gateway: MashovGateway,
     store: MashovStore,
     student: StudentConfig,
+    summaries_config: LessonSummariesConfig,
     group_jid: str,
     now: datetime,
   ) -> int:
@@ -341,7 +349,7 @@ class MashovSyncAction(Action):
     feed = "lesson_summaries"
     items = await gateway.get_lesson_summaries(
       student.student_id,
-      history_endpoint=self.config.lesson_history_endpoint,
+      history_endpoint=summaries_config.history_endpoint,
     )
     seeded = await store.is_feed_seeded(rule_key, feed, student.student_id)
     seen_hashes = await store.load_seen_hashes(rule_key, feed, student.student_id)
@@ -468,11 +476,11 @@ class MashovSyncAction(Action):
     gateway: MashovGateway,
     store: MashovStore,
     student: StudentConfig,
+    ishur_config: IshurConfig,
     behavior_items,
     group_jid: str,
     now: datetime,
   ) -> int:
-    ishur_config = self.config.ishur
     pending_items: list[IshurItem] = []
 
     if ishur_config.permission_forms:
@@ -568,8 +576,8 @@ class MashovSyncAction(Action):
     )
     return 1
 
-  def _is_approver_allowed(self, reaction: IncomingReaction) -> bool:
-    allowed = [entry.strip() for entry in self.config.ishur.allowed_approvers if entry.strip()]
+  def _is_approver_allowed(self, ishur_config: IshurConfig, reaction: IncomingReaction) -> bool:
+    allowed = [entry.strip() for entry in ishur_config.allowed_approvers if entry.strip()]
     if not allowed:
       return True
     sender_jid = to_non_agent_device(reaction.sender_jid)
@@ -584,11 +592,12 @@ class MashovSyncAction(Action):
 
   async def handle_reaction(self, context: ActionContext, reaction: IncomingReaction) -> None:
     """Approve a pending ishur prompt when an allowed user reacts with 👍."""
-    if not self.config.feeds.ishurim or not self.config.ishur.enabled:
+    ishur_config = self.config.resolved_ishur()
+    if ishur_config is None:
       return
-    if reaction.emoji.strip() not in self.config.ishur.approval_emojis:
+    if reaction.emoji.strip() not in ishur_config.approval_emojis:
       return
-    if not self._is_approver_allowed(reaction):
+    if not self._is_approver_allowed(ishur_config, reaction):
       return
 
     now = context.now()
@@ -623,8 +632,8 @@ class MashovSyncAction(Action):
           student_id=prompt.student_id,
           kind=prompt.kind,
           payload=prompt.payload,
-          form_approve_endpoint=self.config.ishur.form_approve_endpoint,
-          justification_approve_endpoint=self.config.ishur.justification_approve_endpoint,
+          form_approve_endpoint=ishur_config.form_approve_endpoint,
+          justification_approve_endpoint=ishur_config.justification_approve_endpoint,
         )
     except Exception as error:
       context.log.error("[MashovSync] Ishur approval %s failed: %s", prompt_id, error)
