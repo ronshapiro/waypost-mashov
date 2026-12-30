@@ -174,7 +174,7 @@ class LessonSummariesConfig(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
   enabled: bool = True
-  history_endpoint: str = "/api/students/{student_id}/lessons_history"
+  history_endpoint: str = ""
 
 
 class IshurConfig(BaseModel):
@@ -188,8 +188,8 @@ class IshurConfig(BaseModel):
   approval_emojis: list[str] = Field(default_factory=lambda: list(DEFAULT_APPROVAL_EMOJIS))
   allowed_approvers: list[str] = Field(default_factory=list)
   deep_link_base_url: str = "https://web.mashov.info/students/main"
-  forms_endpoint: str = "/api/students/{student_id}/forms"
-  form_approve_endpoint: str = "/api/students/{student_id}/forms/{item_id}/approve"
+  forms_endpoint: str = "/api/schoolActivities/permitted"
+  form_approve_endpoint: str = "/api/students/{student_id}/schoolActivities/{item_id}"
   justification_approve_endpoint: str = "/api/students/{student_id}/behave/justify"
   default_justification_id: int = 1
 
