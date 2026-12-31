@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import base64
 import html
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from types import TracebackType
-from typing import Any, Protocol, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypeVar
 
 from mashov import MashovClient, MashovError, MashovRequestError
 from mashov.models import MashovSession
 from waypost.api import RunLocks
+
+if TYPE_CHECKING:
+  import httpx
 
 from waypost_mashov.credentials import ResolvedCredentials
 from waypost_mashov.models import (
@@ -500,18 +505,114 @@ class _CachedSession:
 
 
 _session_cache: dict[_SessionCacheKey, _CachedSession] = {}
+_persisted_sessions: dict[_SessionCacheKey, _CachedSession] = {}
 _session_locks = RunLocks()
 
 
 def clear_session_cache() -> None:
   """Clear all cached Mashov sessions (primarily for tests)."""
   _session_cache.clear()
+  _persisted_sessions.clear()
 
 
 def _is_auth_expired_error(error: MashovRequestError) -> bool:
-  """True when Mashov rejected a request with HTTP 401 or 403 (expired session)."""
+  """True when Mashov rejected a request due to an expired or unauthorized session."""
   message = str(error)
-  return "failed (401)" in message or "failed (403)" in message
+  return any(f"failed ({status_code})" in message for status_code in (401, 403, 419, 440))
+
+
+def _parse_cookie_header(cookie_header: str) -> dict[str, str]:
+  """Parse a `Cookie` header string into an ordered name-to-value mapping."""
+  cookies: dict[str, str] = {}
+  for entry in cookie_header.split(";"):
+    stripped = entry.strip()
+    if "=" not in stripped:
+      continue
+    raw_name, raw_value = stripped.split("=", 1)
+    cookie_name = raw_name.strip()
+    cookie_value = raw_value.strip()
+    if cookie_name and cookie_value:
+      cookies[cookie_name] = cookie_value
+  return cookies
+
+
+def _extract_jwt_user_id(mashov_auth_token: str | None) -> str:
+  """Extract the parent `UserId` claim from a Mashov JWT without making a login request."""
+  if not mashov_auth_token:
+    return ""
+  segments = mashov_auth_token.split(".")
+  if len(segments) < 2:
+    return ""
+  payload_segment = segments[1]
+  padded_segment = payload_segment + "=" * (-len(payload_segment) % 4)
+  try:
+    decoded_payload = base64.urlsafe_b64decode(padded_segment).decode("utf-8")
+    claims = json.loads(decoded_payload)
+  except (ValueError, UnicodeDecodeError):
+    return ""
+  if not isinstance(claims, Mapping):
+    return ""
+  return _string_field(claims, "UserId", "userId")
+
+
+def _session_user_id(session: MashovSession) -> str:
+  """Extract the parent `UserId` claim from a `MashovSession`'s JWT cookie if present."""
+  token = session.mashov_auth_token or _parse_cookie_header(session.cookie_header).get(
+    "MashovAuthToken"
+  )
+  return _extract_jwt_user_id(token)
+
+
+def _merge_session_from_response(
+  session: MashovSession,
+  response: httpx.Response,
+) -> MashovSession | None:
+  """Return an updated `MashovSession` if `response` rotated session cookies or CSRF token."""
+  updated_cookies: dict[str, str] = {}
+  for cookie in response.cookies.jar:
+    cookie_name = cookie.name.strip()
+    cookie_value = (cookie.value or "").strip()
+    if cookie_name and cookie_value:
+      updated_cookies[cookie_name] = cookie_value
+
+  rotated_csrf = (response.headers.get("x-csrf-token") or "").strip()
+  if not updated_cookies and not rotated_csrf:
+    return None
+
+  merged_cookies = _parse_cookie_header(session.cookie_header)
+  changed = False
+  for cookie_name, cookie_value in updated_cookies.items():
+    if merged_cookies.get(cookie_name) != cookie_value:
+      merged_cookies[cookie_name] = cookie_value
+      changed = True
+
+  next_csrf_header = session.csrf_header_token
+  if rotated_csrf:
+    if rotated_csrf != session.csrf_header_token:
+      next_csrf_header = rotated_csrf
+      changed = True
+  elif (
+    "Csrf-Token" in updated_cookies
+    and session.csrf_cookie_token == session.csrf_header_token
+    and updated_cookies["Csrf-Token"] != session.csrf_header_token
+  ):
+    next_csrf_header = updated_cookies["Csrf-Token"]
+    changed = True
+
+  if not changed:
+    return None
+
+  next_cookie_header = "; ".join(
+    f"{cookie_name}={cookie_value}" for cookie_name, cookie_value in merged_cookies.items()
+  )
+  return MashovSession(
+    csrf_header_token=next_csrf_header,
+    cookie_header=next_cookie_header,
+    base_url=session.base_url,
+    year=session.year,
+    mashov_auth_token=merged_cookies.get("MashovAuthToken", session.mashov_auth_token),
+    csrf_cookie_token=merged_cookies.get("Csrf-Token", session.csrf_cookie_token),
+  )
 
 
 class PyMashovGateway:
@@ -545,6 +646,65 @@ class PyMashovGateway:
       year=credentials.year,
       base_url=credentials.base_url,
     )
+    self._session_dirty = False
+    self._attach_response_hook()
+
+  def _attach_response_hook(self) -> None:
+    """Register an `httpx` response hook to capture Mashov's sliding `Set-Cookie` rotations."""
+    http_client = getattr(self._client, "_http", None)
+    event_hooks = getattr(http_client, "event_hooks", None)
+    if isinstance(event_hooks, dict):
+      response_hooks = event_hooks.setdefault("response", [])
+      if isinstance(response_hooks, list):
+        response_hooks.append(self._handle_http_response)
+
+  async def _handle_http_response(self, response: httpx.Response) -> None:
+    """Update the shared session whenever Mashov rotates `MashovAuthToken` or CSRF headers."""
+    if response.status_code >= 400:
+      return
+    try:
+      request_path = response.request.url.path.rstrip("/")
+    except RuntimeError:
+      request_path = ""
+    if request_path.endswith("/api/login"):
+      return
+
+    current_session: MashovSession | None = getattr(self._client, "_session", None)
+    if current_session is None:
+      return
+
+    refreshed_session = _merge_session_from_response(current_session, response)
+    if refreshed_session is None:
+      return
+
+    self._client._session = refreshed_session
+    cached = _session_cache.get(self._cache_key)
+    parent_user_id = (cached.parent_user_id if cached is not None else "") or _session_user_id(
+      refreshed_session
+    )
+    _session_cache[self._cache_key] = _CachedSession(
+      session=refreshed_session,
+      parent_user_id=parent_user_id,
+    )
+    self._session_dirty = True
+
+  async def _persist_dirty_session(self) -> None:
+    """Flush rotated sliding-session tokens once when the gateway context closes."""
+    if not self._session_dirty:
+      return
+    self._session_dirty = False
+    async with _session_locks:
+      cached = _session_cache.get(self._cache_key)
+      if cached is None or _persisted_sessions.get(self._cache_key) == cached:
+        return
+      self._session_store.save(
+        self._storage_key,
+        PersistedSession.from_mashov_session(
+          cached.session,
+          parent_user_id=cached.parent_user_id,
+        ),
+      )
+      _persisted_sessions[self._cache_key] = cached
 
   async def __aenter__(self) -> Self:
     await self._client.__aenter__()
@@ -556,7 +716,10 @@ class PyMashovGateway:
     exception_value: BaseException | None,
     traceback: TracebackType | None,
   ) -> None:
-    await self._client.__aexit__(exception_type, exception_value, traceback)
+    try:
+      await self._persist_dirty_session()
+    finally:
+      await self._client.__aexit__(exception_type, exception_value, traceback)
 
   async def _ensure_session(self, *, force_refresh: bool = False) -> MashovSession:
     """Reuse a cached or persisted `MashovSession`, logging in only when missing or expired."""
@@ -576,23 +739,34 @@ class PyMashovGateway:
       if not force_refresh:
         persisted = self._session_store.load(self._storage_key)
         if persisted is not None:
+          restored_session = persisted.to_mashov_session()
+          parent_user_id = persisted.parent_user_id or _session_user_id(restored_session)
           restored = _CachedSession(
-            session=persisted.to_mashov_session(),
-            parent_user_id=persisted.parent_user_id,
+            session=restored_session,
+            parent_user_id=parent_user_id,
           )
           _session_cache[self._cache_key] = restored
+          _persisted_sessions[self._cache_key] = restored
           self._client._session = restored.session
           return restored.session
 
+      http_client = getattr(self._client, "_http", None)
+      http_cookies = getattr(http_client, "cookies", None)
+      if http_cookies is not None and hasattr(http_cookies, "clear"):
+        http_cookies.clear()
       self._client._session = None
       fresh_session = await self._client.login()
-      existing_parent_id = cached.parent_user_id if cached is not None else ""
+      existing_parent_id = (
+        cached.parent_user_id if cached is not None else ""
+      ) or _session_user_id(fresh_session)
       updated = _CachedSession(session=fresh_session, parent_user_id=existing_parent_id)
       _session_cache[self._cache_key] = updated
       self._session_store.save(
         self._storage_key,
         PersistedSession.from_mashov_session(fresh_session, parent_user_id=existing_parent_id),
       )
+      _persisted_sessions[self._cache_key] = updated
+      self._session_dirty = False
       return fresh_session
 
   async def _call_authenticated(self, operation: Callable[[], Awaitable[_T]]) -> _T:
@@ -673,9 +847,19 @@ class PyMashovGateway:
     return parse_timetable(raw_timetable, raw_bells)
 
   async def _resolve_parent_user_id(self) -> str:
+    session = await self._ensure_session()
     cached = _session_cache.get(self._cache_key)
     if cached is not None and cached.parent_user_id:
       return cached.parent_user_id
+    jwt_user_id = _session_user_id(session)
+    if jwt_user_id:
+      if cached is not None:
+        _session_cache[self._cache_key] = _CachedSession(
+          session=cached.session,
+          parent_user_id=jwt_user_id,
+        )
+        self._session_dirty = True
+      return jwt_user_id
     response = await self._client.public_request(
       "POST",
       "/api/login",
@@ -694,14 +878,16 @@ class PyMashovGateway:
         if user_id:
           current_cached = _session_cache.get(self._cache_key)
           if current_cached is not None:
-            _session_cache[self._cache_key] = _CachedSession(
+            updated = _CachedSession(
               session=current_cached.session,
               parent_user_id=user_id,
             )
+            _session_cache[self._cache_key] = updated
             self._session_store.save(
               self._storage_key,
               PersistedSession.from_mashov_session(current_cached.session, parent_user_id=user_id),
             )
+            _persisted_sessions[self._cache_key] = updated
           return user_id
     return ""
 

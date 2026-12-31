@@ -170,7 +170,7 @@ class IshurConfig(BaseModel):
 
 
 class MashovSyncConfig(ActionConfig):
-  """Configuration for the `mashov_sync` hourly polling and reaction-approval action.
+  """Configuration for the `mashov_sync` periodic polling and reaction-approval action.
 
   Features default to off (`default_enabled: false`) and are enabled by providing their
   nested config object (or `true` shorthand). Setting `default_enabled: true` enables any
@@ -181,7 +181,7 @@ class MashovSyncConfig(ActionConfig):
   students: list[StudentConfig] = Field(default_factory=list)
   whatsapp_account: str = ""
   poll_window: str = "08:00-21:00"
-  poll_interval_minutes: int = 60
+  poll_interval_minutes: int = 30
   poll_days: list[str] = Field(default_factory=lambda: list(DEFAULT_SCHOOL_DAYS))
   default_enabled: bool = False
   homework: HomeworkConfig | None = None
