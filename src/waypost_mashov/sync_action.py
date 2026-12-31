@@ -1,4 +1,4 @@
-"""The `mashov_sync` action: hourly Mashov polling, calendar sync, and thumbs-up ishur approvals."""
+"""The `mashov_sync` action: Mashov polling, calendar sync, and thumbs-up ishur approvals."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ GatewayFactory = Callable[[ResolvedCredentials], MashovGateway]
 
 
 class MashovSyncAction(Action):
-  """Polls Mashov hourly for new updates and approves ishur prompts on 👍 reactions."""
+  """Polls Mashov periodically for new updates and approves ishur prompts on 👍 reactions."""
 
   type_name: ClassVar[str] = "mashov_sync"
   Config: ClassVar[type[MashovSyncConfig]] = MashovSyncConfig

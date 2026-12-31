@@ -25,6 +25,20 @@ def test_expand_poll_times_hourly() -> None:
   assert times == [time(8, 0), time(9, 0), time(10, 0), time(11, 0)]
 
 
+def test_default_poll_interval_is_thirty_minutes() -> None:
+  config = MashovSyncConfig(
+    credentials=MashovCredentialsConfig(semel="123456", username="111"),
+    students=[StudentConfig(student_id="student-1", name="Noa")],
+  )
+  assert config.poll_interval_minutes == 30
+  assert expand_poll_times("08:00-09:30", config.poll_interval_minutes) == [
+    time(8, 0),
+    time(8, 30),
+    time(9, 0),
+    time(9, 30),
+  ]
+
+
 def test_default_academic_year_rolls_over_in_september() -> None:
   assert default_academic_year(datetime(2026, 8, 31, tzinfo=UTC)) == "2026"
   assert default_academic_year(datetime(2026, 9, 1, tzinfo=UTC)) == "2027"

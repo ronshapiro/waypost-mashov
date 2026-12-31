@@ -4,14 +4,14 @@ Standalone custom action plugin for [`waypost`](https://github.com/ronshapiro/wa
 
 ## Actions Included
 
-### 1. `mashov_sync` — Hourly Incremental Poller & Ishur Approval Handler
+### 1. `mashov_sync` — Incremental Poller & Ishur Approval Handler
 
-Polls Mashov on a configurable interval window (default: every 60 minutes, `08:00-21:00`, Sun–Fri), deduplicates against SQLite, and sends WhatsApp updates only for newly added or updated items.
+Polls Mashov on a configurable interval window (default: every 30 minutes, `08:00-21:00`, Sun–Fri — keeping Mashov's 60-minute sliding session alive between polls), deduplicates against SQLite, and sends WhatsApp updates only for newly added or updated items.
 
 All features **default off** (`default_enabled: false`) and are enabled by providing their nested config block (or `true` shorthand). Set `default_enabled: true` if you want every feature enabled by default and only override the ones you want disabled (`false`).
 
 - **`homework` (+ optional nested `calendar`):** Sends newly assigned homework to WhatsApp and optionally creates Google Calendar events via `gog`.
-- **`lesson_summaries` (*מה נלמד בשיעור*):** Polls hourly for newly entered lesson topics/summaries so you know what each child learned throughout the day.
+- **`lesson_summaries` (*מה נלמד בשיעור*):** Polls for newly entered lesson topics/summaries so you know what each child learned throughout the day.
 - **`ishur` (*אישורים* — permission forms & absence justifications):** Sends a WhatsApp prompt with details, a Mashov deep link, and a short tag (`[#abcdef]`). React with **👍** to approve directly in Mashov; the action reacts **✅** on success (or **❌** with error details).
 - **`grades`, `behavior`, `messages`, `timetable_changes`:** Enable with `true` (or `{}`). `timetable_changes` compares each weekday's timetable against the previously stored week's schedule and sends a per-lesson diff when anything changes.
 
@@ -66,7 +66,7 @@ rules:
             - student_id: "00000000-0000-0000-0000-000000000001"
               name: "נועה"
           poll_window: "08:00-21:00"
-          poll_interval_minutes: 60
+          poll_interval_minutes: 30
           poll_days: ["sun", "mon", "tue", "wed", "thu", "fri"]
           seed_on_first_run: true
           homework:
